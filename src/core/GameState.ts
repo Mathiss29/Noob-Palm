@@ -1,5 +1,6 @@
-import { COLLECTION_CANDIDATE_IDS, EquipSlot, GridItemInstance, SerializedGrid } from '../data/items';
-import { VehicleType } from '../data/vehicles';
+import { COLLECTION_CANDIDATE_IDS, EquipSlot, getItemDef, GridItemInstance, SerializedGrid } from '../data/items';
+import { VEHICLE_DEFS, VehicleType } from '../data/vehicles';
+import { InventoryGrid } from '../inventory/InventoryGrid';
 
 export const VINNIE_DEBT_INITIAL = 50000;
 export const HIDEOUT_PRICE = 8000;
@@ -68,7 +69,7 @@ export class GameState {
   public cleanCash = 500;
   public dirtyCash = 0;
   public vinnieDebt = VINNIE_DEBT_INITIAL;
-  public notoriety = 0; // 0..5 float (display floor/ceil)
+  public notoriety = 0; // 0..5 float
   public isCriminal = false;
   public maskCooldown = 0; // seconds remaining before safe unmask completes
   public playerHp = 100;
@@ -106,9 +107,9 @@ export class GameState {
     outfit: null,
   };
 
-  public backpackData: SerializedGrid = { cols: 4, rows: 4, items: [] };
-  public stashData: SerializedGrid = { cols: 4, rows: 4, items: [] };
-  public vehicleTrunksData: Record<string, SerializedGrid> = {};
+  public backpack = new InventoryGrid(4, 4);
+  public stash = new InventoryGrid(4, 4);
+  public vehicleTrunks: Record<string, InventoryGrid> = {};
 
   public getNotorietyLevel(): number {
     return Math.min(5, Math.max(0, Math.floor(this.notoriety)));
@@ -140,6 +141,150 @@ export class GameState {
     return { cols: 4, rows: 4 };
   }
 
+  public getOrCreateVehicleTrunk(vehicleId: string, type: VehicleType): InventoryGrid {
+    let trunk = this.vehicleTrunks[vehicleId];
+    if (!trunk) {
+      const def = VEHICLE_DEFS[type];
+      trunk = new InventoryGrid(def.trunkCols, def.trunkRows);
+      this.vehicleTrunks[vehicleId] = trunk;
+    }
+    return trunk;
+  }
+
+  public hasTool(itemId: string): boolean {
+    if (this.equipment.tool?.itemId === itemId) return true;
+    return this.backpack.findItemById(itemId) !== undefined;
+  }
+
+  public consumeToolUse(itemId: string): boolean {
+    // Prefer equipped tool first
+    const eq = this.equipment.tool;
+    if (eq && eq.itemId === itemId) {
+      if (eq.uses !== undefined) {
+        eq.uses -= 1;
+        if (eq.uses <= 0) {
+          if (eq.qty > 1) {
+            eq.qty -= 1;
+            eq.uses = getItemDef(itemId).maxUses;
+          } else {
+            this.equipment.tool = null;
+          }
+        }
+      }
+      return true;
+    }
+
+    const inst = this.backpack.findItemById(itemId);
+    if (!inst) return false;
+    if (inst.uses !== undefined) {
+      inst.uses -= 1;
+      if (inst.uses <= 0) {
+        if (inst.qty > 1) {
+          inst.qty -= 1;
+          inst.uses = getItemDef(itemId).maxUses;
+        } else {
+          this.backpack.removeItem(inst.instanceId);
+        }
+      }
+    }
+    return true;
+  }
+
+  public equipFromGrid(
+    grid: InventoryGrid,
+    instanceId: string
+  ): { ok: boolean; message?: string } {
+    const inst = grid.getItem(instanceId);
+    if (!inst) return { ok: false };
+    const def = getItemDef(inst.itemId);
+    if (!def.equipSlot) {
+      return { ok: false, message: "Cet objet ne peut pas être équipé." };
+    }
+    const slot = def.equipSlot;
+    const previous = this.equipment[slot];
+
+    // If swapping a bag, ensure the new bag can hold current backpack items
+    if (slot === 'bag') {
+      const targetCols = def.bagCols ?? 4;
+      const targetRows = def.bagRows ?? 4;
+      const removedTemp = grid.removeItem(instanceId);
+      const resized = this.backpack.resize(targetCols, targetRows);
+      if (!resized) {
+        if (removedTemp) {
+          grid.placeItem(
+            removedTemp.itemId,
+            removedTemp.x,
+            removedTemp.y,
+            removedTemp.rotated,
+            removedTemp.qty,
+            removedTemp.uses,
+            removedTemp.instanceId
+          );
+        }
+        return {
+          ok: false,
+          message: "Trop d'objets dans le sac pour équiper un sac plus petit.",
+        };
+      }
+      this.equipment.bag = removedTemp;
+      if (previous) {
+        const rem = grid.autoAddItem(previous.itemId, previous.qty, previous.uses);
+        if (rem > 0) {
+          this.stash.autoAddItem(previous.itemId, previous.qty, previous.uses);
+        }
+      }
+      return { ok: true };
+    }
+
+    const removed = grid.removeItem(instanceId);
+    if (!removed) return { ok: false };
+    this.equipment[slot] = removed;
+    if (previous) {
+      const rem = grid.autoAddItem(previous.itemId, previous.qty, previous.uses);
+      if (rem > 0) {
+        const rem2 = this.backpack.autoAddItem(previous.itemId, previous.qty, previous.uses);
+        if (rem2 > 0) {
+          this.stash.autoAddItem(previous.itemId, previous.qty, previous.uses);
+        }
+      }
+    }
+    return { ok: true };
+  }
+
+  public unequipToGrid(slot: EquipSlot, targetGrid: InventoryGrid): { ok: boolean; message?: string } {
+    const equipped = this.equipment[slot];
+    if (!equipped) return { ok: false };
+    if (slot === 'mask') {
+      return { ok: false, message: 'Gardez votre masque équipé (touche M pour le porter).' };
+    }
+    if (slot === 'bag') {
+      // Must fit in 4x4 pockets
+      const clone = new InventoryGrid(this.backpack.cols, this.backpack.rows);
+      clone.deserialize(this.backpack.serialize());
+      if (!clone.resize(4, 4)) {
+        return { ok: false, message: 'Videz votre sac avant de le retirer (poches 4x4).' };
+      }
+      if (!targetGrid.canAutoAddInstance(equipped)) {
+        return { ok: false, message: 'Pas assez de place dans le sac/coffre.' };
+      }
+      this.backpack.resize(4, 4);
+      targetGrid.autoAddItem(equipped.itemId, equipped.qty, equipped.uses);
+      this.equipment.bag = null;
+      return { ok: true };
+    }
+
+    if (!targetGrid.canAutoAddInstance(equipped)) {
+      return { ok: false, message: 'Pas assez de place.' };
+    }
+    targetGrid.autoAddItem(equipped.itemId, equipped.qty, equipped.uses);
+    this.equipment[slot] = null;
+    return { ok: true };
+  }
+
+  public expandStashForHideout(): void {
+    this.stash.resize(8, 6);
+  }
+
   public canAffordAnyCash(price: number): boolean {
     return this.cleanCash + this.dirtyCash >= price;
   }
@@ -153,7 +298,6 @@ export class GameState {
   }
 
   public updatePassiveTimers(dt: number, inSafeZone: boolean): void {
-    // Laundering: $500 dirty -> clean every 5s
     if (this.stations.launderingOwned && this.stations.launderingPool > 0) {
       this.stations.launderingTimer += dt;
       if (this.stations.launderingTimer >= 5) {
@@ -167,7 +311,6 @@ export class GameState {
       this.stations.launderingTimer = 0;
     }
 
-    // Workbench contraband processing: 20s
     if (this.stations.workbenchOwned && this.stations.workbenchActive && !this.stations.workbenchReady) {
       this.stations.workbenchTimer -= dt;
       if (this.stations.workbenchTimer <= 0) {
@@ -177,12 +320,10 @@ export class GameState {
       }
     }
 
-    // Collection refresh cooldown: 60s
     if (this.stations.collectionCooldown > 0) {
       this.stations.collectionCooldown = Math.max(0, this.stations.collectionCooldown - dt);
     }
 
-    // Slow notoriety decay when staying discreet in safe zone
     if (inSafeZone && !this.isCriminal && this.notoriety > 0) {
       this.notoriety = Math.max(0, this.notoriety - dt * 0.04);
     }
@@ -209,21 +350,10 @@ export class GameState {
         bag: this.equipment.bag ? { ...this.equipment.bag } : null,
         outfit: this.equipment.outfit ? { ...this.equipment.outfit } : null,
       },
-      backpack: {
-        cols: this.backpackData.cols,
-        rows: this.backpackData.rows,
-        items: this.backpackData.items.map((i) => ({ ...i })),
-      },
-      stash: {
-        cols: this.stashData.cols,
-        rows: this.stashData.rows,
-        items: this.stashData.items.map((i) => ({ ...i })),
-      },
+      backpack: this.backpack.serialize(),
+      stash: this.stash.serialize(),
       vehicleTrunks: Object.fromEntries(
-        Object.entries(this.vehicleTrunksData).map(([k, g]) => [
-          k,
-          { cols: g.cols, rows: g.rows, items: g.items.map((i) => ({ ...i })) },
-        ])
+        Object.entries(this.vehicleTrunks).map(([k, g]) => [k, g.serialize()])
       ),
     };
   }
@@ -273,9 +403,27 @@ export class GameState {
       outfit: data.equipment?.outfit ?? null,
     };
 
-    this.backpackData = data.backpack ?? { cols: 4, rows: 4, items: [] };
-    this.stashData = data.stash ?? { cols: 4, rows: 4, items: [] };
-    this.vehicleTrunksData = data.vehicleTrunks ?? {};
+    if (data.backpack) {
+      this.backpack.deserialize(data.backpack);
+    } else {
+      const dims = this.getBagDimensions();
+      this.backpack = new InventoryGrid(dims.cols, dims.rows);
+    }
+
+    if (data.stash) {
+      this.stash.deserialize(data.stash);
+    } else {
+      this.stash = new InventoryGrid(this.hideoutOwned ? 8 : 4, this.hideoutOwned ? 6 : 4);
+    }
+
+    this.vehicleTrunks = {};
+    if (data.vehicleTrunks) {
+      for (const [k, g] of Object.entries(data.vehicleTrunks)) {
+        const grid = new InventoryGrid(g.cols, g.rows);
+        grid.deserialize(g);
+        this.vehicleTrunks[k] = grid;
+      }
+    }
   }
 
   public reset(): void {

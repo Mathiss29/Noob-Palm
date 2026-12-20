@@ -1,12 +1,41 @@
 import './style.css';
 import * as THREE from 'three';
 import { createMotelCactus, createPalmTree, createPlayerMesh, createVehicleMesh } from './assets/MeshFactory';
+import { SoundManager } from './audio/SoundManager';
+import { GameState } from './core/GameState';
+import { InputManager } from './core/InputManager';
+import { InventoryUI } from './inventory/InventoryUI';
 
 const container = document.getElementById('canvas-container');
-if (container) {
+const uiRoot = document.getElementById('ui-root');
+
+if (container && uiRoot) {
+  const state = new GameState();
+  const sound = new SoundManager();
+  const input = new InputManager();
+  const inventoryUI = new InventoryUI(uiRoot, state, sound, (msg) => {
+    console.info('[NoobPalm]', msg);
+  });
+
+  state.backpack.autoAddItem('crumpled_bills', 4);
+  state.backpack.autoAddItem('alcohol_pack', 1);
+  state.stash.autoAddItem('lockpick_kit', 1, 3);
+
+  input.onKeyDown((code) => {
+    if (code === 'Tab' || code === 'KeyI') {
+      if (inventoryUI.isOpen()) {
+        inventoryUI.close();
+        input.setUiOpen(false);
+      } else {
+        input.setUiOpen(true);
+        inventoryUI.open(state.stash, 'Coffre du Motel');
+      }
+    }
+  });
+  inventoryUI.setOnClose(() => input.setUiOpen(false));
+
   const scene = new THREE.Scene();
   scene.background = new THREE.Color(0x5bb5e8);
-
   const camera = new THREE.PerspectiveCamera(60, window.innerWidth / window.innerHeight, 0.1, 300);
   camera.position.set(16, 9, 22);
   camera.lookAt(0, 2, 0);
