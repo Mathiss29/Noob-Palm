@@ -3,10 +3,12 @@ import * as THREE from 'three';
 import { SoundManager } from './audio/SoundManager';
 import { GameState } from './core/GameState';
 import { InputManager } from './core/InputManager';
+import { VEHICLE_DEFS } from './data/vehicles';
 import { InventoryUI } from './inventory/InventoryUI';
 import { HeistManager } from './world/HeistManager';
 import { PlayerController } from './world/PlayerController';
 import { PoliceManager } from './world/PoliceManager';
+import { VehicleManager } from './world/VehicleManager';
 import { WorldBuilder } from './world/WorldBuilder';
 
 const container = document.getElementById('canvas-container');
@@ -49,7 +51,10 @@ if (container && uiRoot) {
   const world = new WorldBuilder(scene);
   const player = new PlayerController(scene, state, world, input);
   const inventoryUI = new InventoryUI(uiRoot, state, sound, notify);
+  const vehicles = new VehicleManager(scene, state, world, input, sound, notify);
   const police = new PoliceManager(scene, state, world, sound, notify, () => {
+    vehicles.activeVehicle = null;
+    sound.updateEngineSound(false, 0);
     player.respawnAtSafeZone();
   });
   const heists = new HeistManager(state, world, sound, notify, (_zone, x, z) => {
@@ -67,7 +72,7 @@ if (container && uiRoot) {
         input.setUiOpen(true);
         inventoryUI.open(null);
       }
-    } else if (code === 'KeyM') {
+    } else if (code === 'KeyM' && !input.isUiOpen()) {
       if (!state.isCriminal) {
         state.isCriminal = true;
         state.maskCooldown = 0;
@@ -76,7 +81,21 @@ if (container && uiRoot) {
         state.maskCooldown = 5;
         notify('Retrait du masque (5s hors de vue)...', 'info');
       }
+    } else if (code === 'KeyG' && !input.isUiOpen()) {
+      if (police.inChase) {
+        police.surrender();
+      }
+    } else if (code === 'KeyF' && !input.isUiOpen()) {
+      vehicles.tryToggleVehicle(player.position, heists, (exitPos) => {
+        player.position.copy(exitPos);
+      });
     } else if (code === 'KeyE' && !input.isUiOpen()) {
+      const trunkCar = vehicles.getNearestTrunk(player.position);
+      if (!vehicles.activeVehicle && trunkCar) {
+        input.setUiOpen(true);
+        inventoryUI.open(trunkCar.trunk, `Coffre — ${VEHICLE_DEFS[trunkCar.type].name}`, false);
+        return;
+      }
       for (const anchor of world.containerAnchors) {
         if (player.position.distanceTo(anchor.position) < 3.1) {
           heists.tryInteractContainer(anchor, (grid, title, isLoot) => {
@@ -112,10 +131,26 @@ if (container && uiRoot) {
     const dt = Math.min(0.05, (now - last) / 1000);
     last = now;
 
+    const isDriving = vehicles.activeVehicle !== null;
     world.update(dt);
-    player.update(dt, camera, false);
+    player.update(dt, camera, isDriving);
+    vehicles.update(dt, camera, () => {
+      if (police.inChase) {
+        police.forceArrest();
+      } else {
+        vehicles.activeVehicle = null;
+      }
+    });
+    const activePos = vehicles.getDriverPosition() ?? player.position;
+    if (isDriving) {
+      player.position.copy(activePos);
+    }
     heists.update(dt);
-    police.update(dt, player.position, false, false);
+    police.update(dt, activePos, vehicles.isDrivingStolen(), isDriving, (dmg) => {
+      vehicles.damageActiveVehicle(dmg, () => {
+        police.forceArrest();
+      });
+    });
     sound.update(dt);
 
     renderer.render(scene, camera);
