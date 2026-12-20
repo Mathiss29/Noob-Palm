@@ -1,85 +1,124 @@
 import './style.css';
 import * as THREE from 'three';
-import { createMotelCactus, createPalmTree, createPlayerMesh, createVehicleMesh } from './assets/MeshFactory';
 import { SoundManager } from './audio/SoundManager';
 import { GameState } from './core/GameState';
 import { InputManager } from './core/InputManager';
 import { InventoryUI } from './inventory/InventoryUI';
+import { HeistManager } from './world/HeistManager';
+import { PlayerController } from './world/PlayerController';
+import { PoliceManager } from './world/PoliceManager';
+import { WorldBuilder } from './world/WorldBuilder';
 
 const container = document.getElementById('canvas-container');
 const uiRoot = document.getElementById('ui-root');
 
 if (container && uiRoot) {
-  const state = new GameState();
-  const sound = new SoundManager();
-  const input = new InputManager();
-  const inventoryUI = new InventoryUI(uiRoot, state, sound, (msg) => {
-    console.info('[NoobPalm]', msg);
-  });
-
-  state.backpack.autoAddItem('crumpled_bills', 4);
-  state.backpack.autoAddItem('alcohol_pack', 1);
-  state.stash.autoAddItem('lockpick_kit', 1, 3);
-
-  input.onKeyDown((code) => {
-    if (code === 'Tab' || code === 'KeyI') {
-      if (inventoryUI.isOpen()) {
-        inventoryUI.close();
-        input.setUiOpen(false);
-      } else {
-        input.setUiOpen(true);
-        inventoryUI.open(state.stash, 'Coffre du Motel');
-      }
-    }
-  });
-  inventoryUI.setOnClose(() => input.setUiOpen(false));
-
   const scene = new THREE.Scene();
-  scene.background = new THREE.Color(0x5bb5e8);
-  const camera = new THREE.PerspectiveCamera(60, window.innerWidth / window.innerHeight, 0.1, 300);
-  camera.position.set(16, 9, 22);
-  camera.lookAt(0, 2, 0);
+  scene.background = new THREE.Color(0x64b5e8);
+  scene.fog = new THREE.Fog(0x64b5e8, 120, 240);
 
+  const camera = new THREE.PerspectiveCamera(62, window.innerWidth / window.innerHeight, 0.1, 350);
   const renderer = new THREE.WebGLRenderer({ antialias: true });
   renderer.setSize(window.innerWidth, window.innerHeight);
   renderer.shadowMap.enabled = true;
+  renderer.shadowMap.type = THREE.PCFSoftShadowMap;
   container.appendChild(renderer.domElement);
+  renderer.domElement.tabIndex = 0;
 
-  const hemi = new THREE.HemisphereLight(0xfff7ed, 0x334155, 0.9);
+  const hemi = new THREE.HemisphereLight(0xfffbeb, 0x334155, 0.95);
   scene.add(hemi);
-  const sun = new THREE.DirectionalLight(0xfffbeb, 1.4);
-  sun.position.set(20, 35, 18);
+  const sun = new THREE.DirectionalLight(0xfff7ed, 1.35);
+  sun.position.set(55, 85, 45);
   sun.castShadow = true;
+  sun.shadow.mapSize.set(1024, 1024);
+  sun.shadow.camera.left = -120;
+  sun.shadow.camera.right = 120;
+  sun.shadow.camera.top = 120;
+  sun.shadow.camera.bottom = -120;
   scene.add(sun);
 
-  const ground = new THREE.Mesh(
-    new THREE.PlaneGeometry(80, 80),
-    new THREE.MeshStandardMaterial({ color: 0x3f6212 })
-  );
-  ground.rotation.x = -Math.PI / 2;
-  ground.receiveShadow = true;
-  scene.add(ground);
+  const state = new GameState();
+  const sound = new SoundManager();
+  const input = new InputManager();
+  input.attachCanvas(renderer.domElement);
 
-  const motel = createMotelCactus();
-  motel.position.set(0, 0, -8);
-  scene.add(motel);
+  const notify = (msg: string, type: 'info' | 'success' | 'error' = 'info'): void => {
+    console.info(`[NoobPalm:${type}] ${msg}`);
+  };
 
-  const car = createVehicleMesh('coupe');
-  car.group.position.set(0, 0, 6);
-  scene.add(car.group);
+  const world = new WorldBuilder(scene);
+  const player = new PlayerController(scene, state, world, input);
+  const inventoryUI = new InventoryUI(uiRoot, state, sound, notify);
+  const police = new PoliceManager(scene, state, world, sound, notify, () => {
+    player.respawnAtSafeZone();
+  });
+  const heists = new HeistManager(state, world, sound, notify, (_zone, x, z) => {
+    police.triggerAlert(x, z);
+  });
 
-  const player = createPlayerMesh();
-  player.group.position.set(4, 0, 5);
-  scene.add(player.group);
+  inventoryUI.setOnClose(() => input.setUiOpen(false));
 
-  const palm = createPalmTree();
-  palm.position.set(-10, 0, 4);
-  scene.add(palm);
+  input.onKeyDown((code) => {
+    sound.unlock();
+    if (code === 'Tab' || code === 'KeyI') {
+      if (inventoryUI.isOpen()) {
+        inventoryUI.close();
+      } else {
+        input.setUiOpen(true);
+        inventoryUI.open(null);
+      }
+    } else if (code === 'KeyM') {
+      if (!state.isCriminal) {
+        state.isCriminal = true;
+        state.maskCooldown = 0;
+        notify('Mode Criminel activé', 'error');
+      } else {
+        state.maskCooldown = 5;
+        notify('Retrait du masque (5s hors de vue)...', 'info');
+      }
+    } else if (code === 'KeyE' && !input.isUiOpen()) {
+      for (const anchor of world.containerAnchors) {
+        if (player.position.distanceTo(anchor.position) < 3.1) {
+          heists.tryInteractContainer(anchor, (grid, title, isLoot) => {
+            input.setUiOpen(true);
+            inventoryUI.open(grid, title, isLoot);
+          });
+          return;
+        }
+      }
+      for (const prop of world.propAnchors) {
+        if (player.position.distanceTo(prop.position) < 3.1) {
+          if (prop.kind === 'alarm_jewelry') {
+            heists.disableJewelryAlarm();
+          } else if (prop.kind === 'stash') {
+            input.setUiOpen(true);
+            inventoryUI.open(state.stash, prop.label, false);
+          }
+          return;
+        }
+      }
+    }
+  });
 
-  const animate = (): void => {
-    requestAnimationFrame(animate);
-    car.group.rotation.y += 0.005;
+  window.addEventListener('resize', () => {
+    camera.aspect = window.innerWidth / window.innerHeight;
+    camera.updateProjectionMatrix();
+    renderer.setSize(window.innerWidth, window.innerHeight);
+  });
+
+  let last = performance.now();
+  const loop = (now: number): void => {
+    requestAnimationFrame(loop);
+    const dt = Math.min(0.05, (now - last) / 1000);
+    last = now;
+
+    world.update(dt);
+    player.update(dt, camera, false);
+    heists.update(dt);
+    police.update(dt, player.position, false, false);
+    sound.update(dt);
+
     renderer.render(scene, camera);
   };
-  animate();
+  requestAnimationFrame(loop);
 }
